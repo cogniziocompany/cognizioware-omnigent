@@ -396,7 +396,9 @@ async def test_the_runner_appends_and_people_page_the_journal(
     }
 
     retried = await client.post(
-        url, json=_write("note", {"body": "again"}, "tool:4"), headers=_runner(session_id)
+        url,
+        json=_write("note", {"body": "# Profile\nN+1 is the top cost"}, "tool:4", step="goal"),
+        headers=_runner(session_id),
     )
     assert retried.json() == written[3]
 

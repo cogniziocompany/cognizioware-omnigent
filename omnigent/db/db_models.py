@@ -1952,6 +1952,8 @@ class SqlSessionJournalEntry(OmnigentBase):
     :param content: The kind's fields as the journal store encodes them:
         compressed JSON, or a deployment's encrypted envelope, at most
         :data:`MAX_STORED_VALUE_BYTES` bytes stored.
+    :param content_digest: The hex SHA-256 digest of the content the caller
+        asked for, so a reused key with different content is refused.
     """
 
     __tablename__ = "session_journal_entries"
@@ -1975,6 +1977,10 @@ class SqlSessionJournalEntry(OmnigentBase):
     # Encoded by the journal store rather than the column type, so a deployment
     # that encrypts content can do a whole page in one call.
     content: Mapped[bytes] = mapped_column(BoundedBinary(MAX_STORED_VALUE_BYTES), nullable=False)
+    # The digest of the content the caller asked for, so a reused key with
+    # different content is refused. Nullable: entries written before it, and
+    # the entries the store adds itself, carry no digest.
+    content_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Every index is non-unique and ends with the primary key: the heads lock,
     # not the database, keeps positions and idempotency keys unique.
