@@ -18,6 +18,7 @@ call. The size check runs on the encoded bytes, so an agent gets
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from collections.abc import Mapping, Sequence
@@ -151,6 +152,42 @@ def _parse_run_cursor(cursor: str) -> tuple[int, str, int]:
 
 def _plan_graph(content: Mapping[str, Any]) -> dict[str, set[str]]:
     return {step["id"]: set(step["depends_on"]) for step in content["steps"]}
+
+
+def _content_digest(
+    kind: str,
+    step: str | None,
+    workflow_id: str | None,
+    scheduled_task_run_id: str | None,
+    start_run: bool,
+    fields: Mapping[str, Any],
+) -> str:
+    """The hex SHA-256 digest of what the caller asked the store to write.
+
+    Covers the kind, the normalized step, the workflow and automation run, and
+    the normalized fields — nothing the store adds itself, such as the
+    position, the version, the graph revision or a copied plan. A write that
+    reuses an idempotency key with different content gets a different digest,
+    so the reuse is refused instead of returning the first entry.
+
+    :param kind: The entry kind.
+    :param step: The normalized plan step, or ``None``.
+    :param workflow_id: The normalized saved workflow, or ``None``.
+    :param scheduled_task_run_id: The automation run, or ``None``.
+    :param start_run: Whether the write starts a run.
+    :param fields: The normalized content fields.
+    """
+    payload = {
+        "kind": kind,
+        "step": step,
+        "workflow_id": workflow_id,
+        "scheduled_task_run_id": scheduled_task_run_id,
+        "start_run": start_run,
+        "fields": dict(fields),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
 
 class SessionJournalStore:
@@ -459,6 +496,16 @@ class SessionJournalStore:
         # Plan and status revision metadata is known only under the lock.
         stored = None if kind in ("plan", "status") else self._stored_contents([fields])[0]
         code = encode_journal_entry_kind(kind)
+        # Computed before the lock: what the caller asked for, and nothing the
+        # store adds itself.
+        content_digest = _content_digest(
+            kind,
+            step,
+            workflow_id,
+            scheduled_task_run_id,
+            start_run,
+            fields,
+        )
 
         def write(session: Session) -> tuple[SqlSessionJournalEntry, bool, dict[str, Any] | None]:
             position = self._lock_head(session, conversation_id)
@@ -481,6 +528,13 @@ class SessionJournalStore:
                 if earlier.kind != code:
                     raise InvalidJournalEntryError(
                         "idempotency_key was already used for a different kind of entry"
+                    )
+                # An entry written before the digest existed carries none, so it
+                # can't be compared and is returned as before.
+                if earlier.content_digest is not None and earlier.content_digest != content_digest:
+                    raise InvalidJournalEntryError(
+                        "idempotency_key was already used for different content; "
+                        "write the changed content under a new idempotency_key"
                     )
                 return earlier, False, None
             entry_text, entry_content = stored, fields
@@ -603,6 +657,7 @@ class SessionJournalStore:
                 step=entry_step,
                 idempotency_key=idempotency_key,
                 content=entry_text,
+                content_digest=content_digest,
             )
             session.add(row)
             _set_next_position(session, conversation_id, position + 1)
@@ -1207,6 +1262,7 @@ def copy_journal_for_fork(
                     workflow_id=None,
                     step=row.step,
                     idempotency_key=row.idempotency_key,
+                    content_digest=row.content_digest,
                     content=row.content,
                 )
             )
