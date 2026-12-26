@@ -1262,6 +1262,7 @@ def copy_journal_for_fork(
                     workflow_id=None,
                     step=row.step,
                     idempotency_key=row.idempotency_key,
+                    content_digest=row.content_digest,
                     content=row.content,
                 )
             )

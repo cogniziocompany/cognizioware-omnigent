@@ -42,6 +42,7 @@ from omnigent.stores.session_journal_store import (
 SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 OTHER = "5d29bee4350489d66feafecfebd94a97"
 MISSING = "f" * 32
+FORK = "3a7d9c1e5b2f4a6c8d0e1f3a5b7c9d2e"
 RUN = "0b6c5f0d8a7e4c3b9a1d2e3f4a5b6c7d"
 
 
@@ -1159,11 +1160,12 @@ def test_a_retried_append_with_the_same_digest_returns_the_first_attempts_entry(
     journal: SessionJournalStore, db_uri: str
 ) -> None:
     first = _note(journal, "tool:call_1")
+    (digest,) = _digests(db_uri)
     retry = _note(journal, "tool:call_1")
     assert retry.created is False
     assert retry.entry == first.entry
     assert _count(db_uri, "session_journal_entries", SESSION) == 1
-    assert _digests(db_uri) == _digests(db_uri)
+    assert _digests(db_uri) == [digest]
 
 
 def test_a_reused_key_with_a_different_digest_is_refused(
@@ -1282,3 +1284,124 @@ def test_the_entries_the_store_adds_have_no_digest(
     assert digests[0] is not None
     assert digests[1] is None and digests[2] is None
     assert digests[3] is not None
+
+
+def test_a_fork_copies_the_digest_and_refuses_a_reused_key_with_other_content(
+    conversations: SqlAlchemyConversationStore,
+    journal: SessionJournalStore,
+    db_uri: str,
+) -> None:
+    fork_id = FORK
+    conversations.create_conversation(conversation_id=fork_id)
+    _note(journal, "tool:call_1")
+    assert copy_journal_for_fork(conversations._session_immediate, SESSION, fork_id) == 1
+    # The fork starts with the source's key and its digest, so a write that
+    # reuses the key with the same content is the same write.
+    assert _digests(db_uri, fork_id) == _digests(db_uri, SESSION)
+    copied = journal.list_entries(fork_id).entries
+    assert len(copied) == 1
+
+    retry = journal.append(
+        fork_id, "note", {"body": "note tool:call_1"}, idempotency_key="tool:call_1"
+    )
+    assert retry.created is False
+    assert retry.entry == copied[0]
+    assert _count(db_uri, "session_journal_entries", fork_id) == 1
+
+    with pytest.raises(InvalidJournalEntryError, match="idempotency_key was already used"):
+        journal.append(
+            fork_id,
+            "note",
+            {"body": "note tool:call_1 changed"},
+            idempotency_key="tool:call_1",
+        )
+    assert _count(db_uri, "session_journal_entries", fork_id) == 1
+
+
+def test_a_fork_copies_an_entry_without_a_digest_as_it_is(
+    conversations: SqlAlchemyConversationStore,
+    journal: SessionJournalStore,
+    db_uri: str,
+) -> None:
+    fork_id = FORK
+    conversations.create_conversation(conversation_id=fork_id)
+    # A status in a later automation run makes the store add a run status and
+    # a copied plan of its own, which carry no digest.
+    journal.append(SESSION, "plan", _plan("verify"), idempotency_key="tool:call_0")
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "started"},
+        idempotency_key="tool:call_1",
+        step="verify",
+        scheduled_task_run_id=RUN,
+    )
+    assert copy_journal_for_fork(conversations._session_immediate, SESSION, fork_id) == 4
+    # The entries the store added keep carrying no digest in the fork.
+    digests = _digests(db_uri, fork_id)
+    assert len(digests) == 4
+    assert digests[0] is not None
+    assert digests[1] is None and digests[2] is None
+    assert digests[3] is not None
+
+
+def test_a_reused_key_with_another_workflow_id_has_a_different_digest_and_is_refused(
+    journal: SessionJournalStore, db_uri: str
+) -> None:
+    # Only a plan names a workflow, so the plan is where the field can differ.
+    journal.append(
+        SESSION, "plan", _plan("tests"), idempotency_key="tool:call_0", workflow_id=WORKFLOW
+    )
+    written = _count(db_uri, "session_journal_entries", SESSION)
+    with pytest.raises(InvalidJournalEntryError, match="idempotency_key was already used"):
+        journal.append(
+            SESSION,
+            "plan",
+            _plan("tests"),
+            idempotency_key="tool:call_0",
+            workflow_id=OTHER_WORKFLOW,
+        )
+    assert _count(db_uri, "session_journal_entries", SESSION) == written
+
+
+def test_a_reused_key_with_another_start_run_has_a_different_digest_and_is_refused(
+    journal: SessionJournalStore, db_uri: str
+) -> None:
+    # A plan naming a workflow is where starting a run is a caller's choice.
+    journal.append(
+        SESSION,
+        "plan",
+        _plan("tests"),
+        idempotency_key="tool:call_0",
+        workflow_id=WORKFLOW,
+        start_run=True,
+    )
+    written = _count(db_uri, "session_journal_entries", SESSION)
+    with pytest.raises(InvalidJournalEntryError, match="idempotency_key was already used"):
+        journal.append(
+            SESSION,
+            "plan",
+            _plan("tests"),
+            idempotency_key="tool:call_0",
+            workflow_id=WORKFLOW,
+            start_run=False,
+        )
+    assert _count(db_uri, "session_journal_entries", SESSION) == written
+
+
+def test_a_reused_key_with_another_scheduled_task_run_id_has_a_different_digest_and_is_refused(
+    journal: SessionJournalStore, db_uri: str
+) -> None:
+    journal.append(
+        SESSION, "plan", _plan("tests"), idempotency_key="tool:call_0", scheduled_task_run_id=RUN
+    )
+    written = _count(db_uri, "session_journal_entries", SESSION)
+    with pytest.raises(InvalidJournalEntryError, match="idempotency_key was already used"):
+        journal.append(
+            SESSION,
+            "plan",
+            _plan("tests"),
+            idempotency_key="tool:call_0",
+            scheduled_task_run_id=None,
+        )
+    assert _count(db_uri, "session_journal_entries", SESSION) == written
