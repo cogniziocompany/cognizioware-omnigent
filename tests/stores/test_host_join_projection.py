@@ -7,13 +7,19 @@ metadata of the same workspace and host.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 
 import pytest
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlHost, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlConversation,
+    SqlHost,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostJoinProjection, HostJoinSession, HostStore
@@ -141,3 +147,70 @@ def test_session_of_other_host_with_same_runner_id(
     assert projection is not None
     assert [session.conversation_id for session in projection.sessions] == [own.id]
     assert foreign.id not in {session.conversation_id for session in projection.sessions}
+
+
+def test_limit_caps_and_orders_sessions(host_store: HostStore, db_uri: str) -> None:
+    """limit caps the newest-first list; limit 0 and 1001 raise ValueError."""
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    conversations = SqlAlchemyConversationStore(db_uri, None)
+    older = conversations.create_conversation(host_id=host_id, workspace="/work")
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            update(SqlConversation)
+            .where(
+                SqlConversation.id == older.id,
+                SqlConversation.workspace_id == current_workspace_id(),
+            )
+            .values(updated_at=now_epoch() - 3600)
+        )
+    newest = conversations.create_conversation(
+        host_id=host_id, workspace="/work", runner_id="runner_abc123"
+    )
+
+    assert (
+        [session.conversation_id for session in host_store.get_join_projection(host_id).sessions]
+        == [newest.id, older.id]
+    )
+    limited = host_store.get_join_projection(host_id, limit=1)
+    assert [session.conversation_id for session in limited.sessions] == [newest.id]
+    with pytest.raises(ValueError):
+        host_store.get_join_projection(host_id, limit=0)
+    with pytest.raises(ValueError):
+        host_store.get_join_projection(host_id, limit=1001)
+
+
+def test_projection_fields_are_exactly_named(host_store: HostStore, db_uri: str) -> None:
+    """The projection exposes exactly the named fields; nothing sensitive is a member."""
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    conversations = SqlAlchemyConversationStore(db_uri, None)
+    conversations.create_conversation(host_id=host_id, workspace="/work")
+    projection = host_store.get_join_projection(host_id)
+
+    assert projection is not None
+    assert {field.name for field in dataclasses.fields(projection)} == {
+        "workspace_id",
+        "host_id",
+        "user_id",
+        "name",
+        "sessions",
+    }
+    assert [
+        field.name
+        for field in dataclasses.fields(projection)
+        if "token" in field.name.lower() or "secret" in field.name.lower()
+    ] == []
+    assert len(projection.sessions) == 1
+    session = projection.sessions[0]
+    assert {field.name for field in dataclasses.fields(session)} == {
+        "conversation_id",
+        "runner_id",
+        "external_session_id",
+    }
+    assert [
+        field.name
+        for field in dataclasses.fields(session)
+        if "token" in field.name.lower() or "secret" in field.name.lower()
+    ] == []
