@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
-from sqlalchemy import Engine, case, or_, select, true, update
+from sqlalchemy import Engine, and_, case, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
+    SqlConversation,
     SqlConversationMetadata,
     SqlHost,
     SqlPreference,
@@ -113,6 +114,34 @@ class Host:
     terminating_sandbox_id: str | None = None
     deleted_at: int | None = None
     account_generation: str | None = None
+
+
+@dataclass(frozen=True)
+class HostJoinSession:
+    """One conversation bound to a host, as returned by :meth:`HostStore.get_join_projection`."""
+
+    conversation_id: str
+    runner_id: str | None
+    external_session_id: str | None
+
+
+@dataclass(frozen=True)
+class HostJoinProjection:
+    """
+    The one-host join projection: a host row joined with its same-workspace sessions.
+
+    :param workspace_id: Databricks workspace id that owns the host row.
+    :param host_id: Host identifier, same text form the store returns elsewhere.
+    :param user_id: Owner identity recorded on the host row.
+    :param name: Host display name.
+    :param sessions: Sessions newest first; at most ``limit`` entries.
+    """
+
+    workspace_id: int
+    host_id: str
+    user_id: str
+    name: str
+    sessions: tuple[HostJoinSession, ...]
 
 
 ManagedSandboxScanCursor = tuple[str, int, str]
@@ -998,6 +1027,70 @@ class HostStore:
             if row is None:
                 return None
             return _row_to_host(row)
+
+    def get_join_projection(self, host_id: str, *, limit: int = 200) -> HostJoinProjection | None:
+        """Project one host with its sessions of the current workspace.
+
+        Read-only; callable by any workspace-scoped server caller (host
+        listing UIs, session launch). Returns ``None`` when *host_id* has
+        no non-deleted row in the current workspace, including when
+        another workspace holds the same host_id. A runner can span
+        hosts, so a runner id alone never identifies a host.
+        """
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        workspace_id = current_workspace_id()
+        with self._session("select_host_join_projection") as session:
+            host_row = session.execute(
+                select(
+                    SqlHost.workspace_id,
+                    SqlHost.host_id,
+                    SqlHost.user_id,
+                    SqlHost.name,
+                )
+                .where(
+                    SqlHost.workspace_id == workspace_id,
+                    SqlHost.host_id == host_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+            ).one_or_none()
+            if host_row is None:
+                return None
+            session_rows = session.execute(
+                select(
+                    SqlConversationMetadata.id,
+                    SqlConversationMetadata.runner_id,
+                    SqlConversationMetadata.external_session_id,
+                )
+                .select_from(SqlConversationMetadata)
+                .join(
+                    SqlConversation,
+                    and_(
+                        SqlConversation.workspace_id == SqlConversationMetadata.workspace_id,
+                        SqlConversation.id == SqlConversationMetadata.id,
+                    ),
+                )
+                .where(
+                    SqlConversationMetadata.workspace_id == workspace_id,
+                    SqlConversationMetadata.host_id == host_id,
+                )
+                .order_by(SqlConversation.updated_at.desc(), SqlConversation.id.desc())
+                .limit(limit)
+            ).all()
+        return HostJoinProjection(
+            workspace_id=host_row[0],
+            host_id=host_row[1],
+            user_id=host_row[2],
+            name=host_row[3],
+            sessions=tuple(
+                HostJoinSession(
+                    conversation_id=session_row[0],
+                    runner_id=session_row[1],
+                    external_session_id=session_row[2],
+                )
+                for session_row in session_rows
+            ),
+        )
 
     def host_identity_taken(self, *, host_id: str, user_id: str, name: str) -> bool:
         """
