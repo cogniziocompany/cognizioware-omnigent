@@ -1031,11 +1031,9 @@ class HostStore:
     def get_join_projection(self, host_id: str, *, limit: int = 200) -> HostJoinProjection | None:
         """Project one host with its sessions of the current workspace.
 
-        Read-only; callable by any workspace-scoped server caller (host
-        listing UIs, session launch). Returns ``None`` when *host_id* has
-        no non-deleted row in the current workspace, including when
-        another workspace holds the same host_id. A runner can span
-        hosts, so a runner id alone never identifies a host.
+        Read-only; callable by any workspace-scoped server caller; returns
+        ``None`` when *host_id* has no non-deleted row in this workspace.
+        A runner can span hosts, so a runner id alone never identifies a host.
         """
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
