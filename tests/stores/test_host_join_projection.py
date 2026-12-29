@@ -10,8 +10,11 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from sqlalchemy import update
+from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import SqlHost, current_workspace_id, workspace_scope
+from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostJoinProjection, HostJoinSession, HostStore
 
@@ -62,3 +65,79 @@ def test_host_with_two_sessions_one_without_runner(
 def test_unknown_host_gives_none(host_store: HostStore) -> None:
     """A host_id with no row in the current workspace projects to None."""
     assert host_store.get_join_projection(uuid.uuid4().hex) is None
+
+
+def test_same_host_id_in_two_workspaces(host_store: HostStore, db_uri: str) -> None:
+    """The same host_id registered in two workspaces: each sees only its own."""
+    host_id = uuid.uuid4().hex
+    workspace_id = current_workspace_id()
+    other_workspace_id = workspace_id + 1
+    with workspace_scope(other_workspace_id):
+        host_store.upsert_on_connect(host_id, "remote-laptop", "bob@example.com")
+    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    conversations = SqlAlchemyConversationStore(db_uri, None)
+    with_runner = conversations.create_conversation(
+        host_id=host_id, workspace="/work", runner_id="runner_abc123"
+    )
+    with workspace_scope(other_workspace_id):
+        other = SqlAlchemyConversationStore(db_uri, None).create_conversation(
+            host_id=host_id, workspace="/elsewhere"
+        )
+
+    mine = host_store.get_join_projection(host_id)
+    assert mine is not None
+    assert mine.workspace_id == workspace_id
+    assert mine.user_id == "alice@example.com"
+    assert mine.name == "laptop"
+    assert {session.conversation_id for session in mine.sessions} == {with_runner.id}
+
+    with workspace_scope(other_workspace_id):
+        theirs = host_store.get_join_projection(host_id)
+    assert theirs is not None
+    assert theirs.workspace_id == other_workspace_id
+    assert theirs.user_id == "bob@example.com"
+    assert theirs.name == "remote-laptop"
+    assert {session.conversation_id for session in theirs.sessions} == {other.id}
+
+
+def test_deleted_host_gives_none(host_store: HostStore, db_uri: str) -> None:
+    """A host row with deleted_at set projects to None, row still present."""
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    conversations = SqlAlchemyConversationStore(db_uri, None)
+    conversations.create_conversation(host_id=host_id, workspace="/work")
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.workspace_id == current_workspace_id(), SqlHost.host_id == host_id)
+            .values(deleted_at=now_epoch())
+        )
+    with Session(engine) as session:
+        row = session.get(SqlHost, (current_workspace_id(), host_id))
+        assert row is not None and row.deleted_at is not None
+
+    assert host_store.get_join_projection(host_id) is None
+
+
+def test_session_of_other_host_with_same_runner_id(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """A session of another host sharing the runner_id stays out of the answer."""
+    host_id = uuid.uuid4().hex
+    other_host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    host_store.upsert_on_connect(other_host_id, "desktop", "alice@example.com")
+    conversations = SqlAlchemyConversationStore(db_uri, None)
+    own = conversations.create_conversation(
+        host_id=host_id, workspace="/work", runner_id="runner_abc123"
+    )
+    foreign = conversations.create_conversation(
+        host_id=other_host_id, workspace="/work", runner_id="runner_abc123"
+    )
+
+    projection = host_store.get_join_projection(host_id)
+
+    assert projection is not None
+    assert [session.conversation_id for session in projection.sessions] == [own.id]
+    assert foreign.id not in {session.conversation_id for session in projection.sessions}
