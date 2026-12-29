@@ -36,9 +36,7 @@ def host_store(db_uri: str) -> HostStore:
     return HostStore(db_uri)
 
 
-def test_host_with_two_sessions_one_without_runner(
-    host_store: HostStore, db_uri: str
-) -> None:
+def test_host_with_two_sessions_one_without_runner(host_store: HostStore, db_uri: str) -> None:
     """A host with two sessions, one without a runner, projects both.
 
     The projection carries the host identity plus both sessions; the
@@ -126,9 +124,7 @@ def test_deleted_host_gives_none(host_store: HostStore, db_uri: str) -> None:
     assert host_store.get_join_projection(host_id) is None
 
 
-def test_session_of_other_host_with_same_runner_id(
-    host_store: HostStore, db_uri: str
-) -> None:
+def test_session_of_other_host_with_same_runner_id(host_store: HostStore, db_uri: str) -> None:
     """A session of another host sharing the runner_id stays out of the answer."""
     host_id = uuid.uuid4().hex
     other_host_id = uuid.uuid4().hex
@@ -169,16 +165,22 @@ def test_limit_caps_and_orders_sessions(host_store: HostStore, db_uri: str) -> N
         host_id=host_id, workspace="/work", runner_id="runner_abc123"
     )
 
-    assert (
-        [session.conversation_id for session in host_store.get_join_projection(host_id).sessions]
-        == [newest.id, older.id]
-    )
+    assert [
+        session.conversation_id for session in host_store.get_join_projection(host_id).sessions
+    ] == [newest.id, older.id]
     limited = host_store.get_join_projection(host_id, limit=1)
     assert [session.conversation_id for session in limited.sessions] == [newest.id]
     with pytest.raises(ValueError):
         host_store.get_join_projection(host_id, limit=0)
     with pytest.raises(ValueError):
         host_store.get_join_projection(host_id, limit=1001)
+
+
+@pytest.mark.parametrize("limit", [True, False, 1.0, 1.5, "2", None])
+def test_limit_rejects_bool_and_non_int(host_store: HostStore, limit: object) -> None:
+    """Anything but a plain int is a ValueError, before a statement runs."""
+    with pytest.raises(ValueError):
+        host_store.get_join_projection(uuid.uuid4().hex, limit=limit)  # type: ignore[arg-type]
 
 
 def test_projection_fields_are_exactly_named(host_store: HostStore, db_uri: str) -> None:

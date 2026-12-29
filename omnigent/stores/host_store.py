@@ -1035,8 +1035,8 @@ class HostStore:
         ``None`` when *host_id* has no non-deleted row in this workspace.
         A runner can span hosts, so a runner id alone never identifies a host.
         """
-        if not 1 <= limit <= 1000:
-            raise ValueError("limit must be between 1 and 1000")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be an integer between 1 and 1000")
         workspace_id = current_workspace_id()
         with self._session("select_host_join_projection") as session:
             host_row = session.execute(
@@ -1045,8 +1045,7 @@ class HostStore:
                     SqlHost.host_id,
                     SqlHost.user_id,
                     SqlHost.name,
-                )
-                .where(
+                ).where(
                     SqlHost.workspace_id == workspace_id,
                     SqlHost.host_id == host_id,
                     SqlHost.deleted_at.is_(None),
